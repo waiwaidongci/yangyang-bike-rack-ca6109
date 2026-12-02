@@ -53,6 +53,20 @@ curl --fail http://127.0.0.1:18304/api/auth/login \
 
 180 行样本含六个点，覆盖工作日的四类架型与五类尺寸，周末按点位轮换抽查一半架型。复核总体反演、宽度限制、稀疏输入、重复调查格以及预算限制。默认保留二维，传一维可查看压缩后保留的惯量。
 
+## 班次排产、补测重排与领架交接
+
+审批通过的运行确定本批**沿用的对应分析维数**（`parameters.dimensions`）。班次子系统在其之上实现逐场留出（leave-one-site-out）稳健排产与单据/库存闭环，所有写接口要求 `analyst` 令牌，读接口对任意已登录角色开放；同一套路由同时挂在规范前缀 `/api/shifts`、`/api/orders` 与说明性别名 `/api/rack-pilot-shifts`、`/api/rack-pilot-orders` 下。
+
+1. `POST /api/shifts` 以 `{name, run_id, budget, inventory}` 开班：`run_id` 必须已有 `approve` 复核；`budget` 是本班试摆点位总数上限（含已领架），`inventory` 是 `{compact_post, angled_rail, standard_loop, cargo_bay}` 的分型库存（缺省为 0，各 0–500）。
+2. 排产先对每个停车点 `h` 剔除该点全部观测、用**同一维数**重拟合 CA，再用重拟合的过度代表量与该点尺寸占比重算每个架型的匹配分，得到每个留出折的全场分值矩阵。仅净宽合格（`required_width_cm <= available_width_cm`）的架型进入候选；每点至多一个架型。
+3. 目标为字典序：先用最大流求分型库存与预算下**最多可排点数**，再在等点数方案中做精确分枝定界（小实例与穷举预言机一致），最大化 `min_f Σ_ placements score_f(site, rack)`，即各次重算中最低的整班总分。响应 `current_plan` 含 `fold_scores`、`score_matrix`、`items`（带每折分值）、`fold_totals`、`min_total_score`、`maximin_fold`、`inventory_usage` 与求解统计。`POST /api/shifts/preview` 可在不落库的情况下用已批准运行和可选 `supplement_dataset_ids` 试算。
+4. 任一留出折因零边际、秩不足等算不出分，计划版本记为 `scorable=false`，班次置 `halted`（`halt_code=holdout_score_unavailable`），此时 `POST /api/shifts/{id}/orders` 返回 `409 new_orders_halted`，即停发新单。
+5. `POST /api/shifts/{id}/orders` 按当前可算分计划的待排项发单（幂等：同一计划项重复发单返回同一批单）；`GET /api/shifts/{id}/orders` 查单。
+6. `POST /api/shifts/{id}/supplements` 做补测入账并**立即重排**：可传已导入批次 `dataset_id`，或直接传 `{name, rows, note}`（行仍受观测字段约束，补测批次不受 35 行下限限制）。补测按入账顺序生成单调 `seq`；重排事务持有班次行锁，与领架串行化。重排成功后：旧版本所有未领单据置 `voided`（旧单没领的不能再领，领旧单返回 `409 order_superseded`）；已领架作为 `fixed` 项强制留在原点，仍占分型库存并计入每个折的整班总分；随后可为新版本待排项发新单。同一补测批次重复入账返回 `409 supplement_already_recorded`。`POST /api/shifts/{id}/replan` 可在不新增补测时手动重算。
+7. `POST /api/orders/{order_id}/pickup`（可带 `Idempotency-Key`）领架：在同一事务内锁班次行、锁单据行，校验单据属于当前有效计划且状态为 `issued`，写入唯一 `rack_pickups`（`order_id` 唯一）与 `rack_inventory_ledger`（每单一条 −1 扣减），并把单据置 `picked`。并发或重试（无论是否换键）命中已有领架记录时直接回读首次结果，**不重复扣库存**；回读体 `pickup.plan` 与 `pickup.min_total_score` 是**领架当时**的计划快照和最低分，之后补测重排不改变该回读。`GET /api/orders/{order_id}` 提供同样的回读。`GET /api/shifts/{id}` 的 `inventory_status` 给出每型 `stock/picked/remaining`。
+
+本地端到端核对脚本覆盖：种子数据 d=2 运行与 approve、六场留出最优排法（`clinic_back/library_lane→compact_post`、`hall_north/studio_row→standard_loop`、`market_west/plaza_edge→cargo_bay`，最低折总分约 3.467071）、领架幂等与库存、补测重排后旧单作废/已领固定、补测与领架并发的两种线性化、同单并发八次只扣一次、不可算分留出停发新单、角色 401/403 与别名路由。领域规则测试见 `backend/tests/test_shift_domain.py`（`cd backend && pytest`）。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。

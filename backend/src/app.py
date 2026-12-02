@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, datasets, reviews, runs, shift_ops
 from src.security import require
 
 
@@ -41,6 +41,14 @@ app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
 for router in (auth.router, datasets.router, runs.router, reviews.router):
     app.include_router(router, prefix="/api")
+# Shift scheduling / orders / pickup: canonical resources plus the
+# descriptive rack-pilot aliases used by the handoff documentation.
+for prefix in ("/api/shifts", "/api/rack-pilot-shifts"):
+    app.include_router(shift_ops.shifts_router, prefix=prefix)
+for prefix in ("/api/orders", "/api/rack-pilot-orders"):
+    app.include_router(shift_ops.orders_router, prefix=prefix)
+# Run-nested creation aliases following the /api/runs/{id}/... convention.
+app.include_router(shift_ops.run_shift_router, prefix="/api")
 
 
 @app.get("/healthz", tags=["Operations"])
@@ -60,6 +68,23 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": decision.RULE, "handoff_route": "/api/runs/{run_id}/release/rack-pilot-placements",
+        "shift_workflow": {
+            "create_shift": "POST /api/shifts",
+            "shift_detail": "GET /api/shifts/{shift_id}",
+            "loso_preview": "POST /api/shifts/preview",
+            "supplement_intake_and_replan": "POST /api/shifts/{shift_id}/supplements",
+            "replan": "POST /api/shifts/{shift_id}/replan",
+            "issue_orders": "POST /api/shifts/{shift_id}/orders",
+            "list_orders": "GET /api/shifts/{shift_id}/orders",
+            "pickup": "POST /api/orders/{order_id}/pickup",
+            "order_readback": "GET /api/orders/{order_id}",
+            "rule": "Approved CA dimensions are reused; leave-one-site-out recomputed match scores; "
+                    "width-qualified rack types are scheduled by per-type inventory and shift budget, "
+                    "maximizing placement count first and the minimum fold whole-shift total second; "
+                    "unscorable holdout folds stop new orders; supplements trigger replan while picked "
+                    "racks stay at origin and keep occupying inventory and score; pickup is idempotent "
+                    "and returns the plan and minimum score captured at pickup.",
+        },
     }
 
 
